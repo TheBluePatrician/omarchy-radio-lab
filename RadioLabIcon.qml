@@ -1,13 +1,14 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 Item {
   id: root
 
   property real iconSize: Style.font.icon
-  property color color: Color.foreground
-  property color badgeColor: Color.urgent
+  property color color: Commons.Color.foreground
+  property color badgeColor: Commons.Color.urgent
   property string mode: "idle"   // empty | idle | monitor | capture
   property int radios: 0
   property bool showBadge: radios > 0
@@ -18,7 +19,7 @@ Item {
   implicitHeight: iconSize
 
   readonly property color waveColor: root.mode === "empty" ? Qt.darker(root.color, 1.7) : root.color
-  readonly property real pulse: root.mode === "capture" ? pulseAnim.value : 1
+  readonly property real pulse: (root.mode === "capture" && !Style.reduceMotion) ? pulseAnim.value : 1
 
   property real sweep: 0
 
@@ -79,7 +80,7 @@ Item {
     width: Math.max(8, parent.width * 0.48)
     height: width
     radius: width / 2
-    color: root.mode === "capture" ? root.badgeColor : Color.popups.background
+    color: root.mode === "capture" ? root.badgeColor : Commons.Color.popups.background
     anchors.right: parent.right
     anchors.bottom: parent.bottom
     anchors.rightMargin: -1
@@ -87,9 +88,10 @@ Item {
     borderSpec: Border.flat(root.mode === "capture" ? root.badgeColor : root.color, 1)
 
     Text {
+      textFormat: Text.PlainText
       anchors.centerIn: parent
       text: root.radios > 9 ? "9+" : String(Math.max(0, root.radios))
-      color: root.mode === "capture" ? Color.background : root.color
+      color: root.mode === "capture" ? Commons.Color.background : root.color
       font.family: Style.font.family
       font.pixelSize: Math.max(6, parent.height * 0.62)
       font.bold: true
@@ -97,9 +99,9 @@ Item {
   }
 
   SequentialAnimation on sweep {
-    running: root.mode === "monitor" || root.mode === "capture"
+    running: !Style.reduceMotion && (root.mode === "monitor" || root.mode === "capture")
     loops: Animation.Infinite
-    NumberAnimation { from: 0; to: 1; duration: 1600; easing.type: Easing.InOutSine }
+    NumberAnimation { from: 0; to: 1; duration: Style.duration(1600); easing.type: Easing.Linear }
   }
 
   QtObject {
@@ -108,10 +110,10 @@ Item {
   }
 
   SequentialAnimation {
-    running: root.mode === "capture"
+    running: !Style.reduceMotion && root.mode === "capture"
     loops: Animation.Infinite
-    NumberAnimation { target: pulseAnim; property: "value"; from: 1; to: 0.55; duration: 700; easing.type: Easing.InOutSine }
-    NumberAnimation { target: pulseAnim; property: "value"; from: 0.55; to: 1; duration: 700; easing.type: Easing.InOutSine }
+    NumberAnimation { target: pulseAnim; property: "value"; from: 1; to: 0.55; duration: Style.duration(700); easing.type: Easing.OutCubic }
+    NumberAnimation { target: pulseAnim; property: "value"; from: 0.55; to: 1; duration: Style.duration(700); easing.type: Easing.OutCubic }
   }
 
   onSweepChanged: canvas.requestPaint()

@@ -5,6 +5,7 @@ import Quickshell
 import Quickshell.Io
 import qs.Ui
 import qs.Commons
+import qs.Commons as Commons
 import "Model.js" as Model
 
 Panel {
@@ -21,15 +22,17 @@ Panel {
   property int phraseIndex: 0
   property int pendingChannel: 0
   property int pendingWidth: 20
+  property string pendingBand: ""
   property var bandByPhy: ({})
+  property var showAll6ByPhy: ({})
   property var labUnlocked: ({})
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
-  readonly property color hoverFill: bar ? Style.hoverFillFor(bar.foreground, Color.accent) : "transparent"
-  readonly property color selectedFill: bar ? Style.selectedFillFor(bar.foreground, Color.accent) : "transparent"
+  readonly property color hoverFill: bar ? Style.hoverFillFor(bar.foreground, Commons.Color.accent) : "transparent"
+  readonly property color selectedFill: bar ? Style.selectedFillFor(bar.foreground, Commons.Color.accent) : "transparent"
   readonly property bool headerHasCursor: cursorActive && focusSection === "header"
   readonly property var radios: {
     var list = (lab.radios || []).slice()
@@ -93,6 +96,13 @@ Panel {
     for (var key in bandByPhy) next[key] = bandByPhy[key]
     next[phy] = band
     bandByPhy = next
+  }
+
+  function toggleAll6For(phy) {
+    var next = {}
+    for (var key in showAll6ByPhy) next[key] = showAll6ByPhy[key]
+    next[phy] = !next[phy]
+    showAll6ByPhy = next
   }
 
   function unlockPhy(phy) {
@@ -168,7 +178,7 @@ Panel {
   function nudgeChannel(dx) {
     var radio = selectedRadio()
     if (!radio || !helperReady || isLocked(radio)) return
-    var presets = Model.channelPresets(radio, bandFor(radio))
+    var presets = Model.channelPresets(radio, bandFor(radio), !!showAll6ByPhy[radio.phy])
     if (!presets.length) return
     var idx = -1
     for (var i = 0; i < presets.length; i++) {
@@ -238,6 +248,7 @@ Panel {
       var start = defaultChannel(radio)
       pendingChannel = start.channel
       pendingWidth = Model.parkWidth(radio, start.band)
+      pendingBand = start.band || ""
       lab.monitorOn(radio.phy, start.channel, pendingWidth, false, start.band)
     }
   }
@@ -249,7 +260,7 @@ Panel {
   }
 
   function toggleCapture(radio) {
-    if (!radio || lab.busy) return
+    if (!radio || lab.busy || radio.disabled) return
     if (radio.capturing) {
       lab.captureStop(radio.phy)
       return
@@ -260,18 +271,25 @@ Panel {
       var ch = (String(radio.band || "") === String(band) && radio.channel) ? radio.channel : pick.channel
       pendingChannel = ch
       pendingWidth = Model.parkWidth(radio, pick.band || band)
+      pendingBand = pick.band || band || ""
       lab.captureStart(radio.phy, false, ch, pick.band || band)
+      return
+    }
+    if (isLocked(radio)) {
+      requestLabUnlock(radio)
       return
     }
     if (radio.role === "monitor" && radio.channel) {
       pendingChannel = radio.channel
       pendingWidth = radio.width || Model.parkWidth(radio, radio.band || "")
+      pendingBand = radio.band || ""
       lab.captureStart(radio.phy, false)
       return
     }
     var parked = defaultChannel(radio)
     pendingChannel = parked.channel
     pendingWidth = Model.parkWidth(radio, parked.band)
+    pendingBand = parked.band || ""
     lab.captureStart(radio.phy, false, parked.channel, parked.band, pendingWidth)
   }
 
@@ -285,6 +303,7 @@ Panel {
     setBandFor(radio.phy, useBand)
     pendingChannel = channel
     pendingWidth = width || 20
+    pendingBand = useBand
     if (!isPassive(radio)) {
       lab.activeScanStart(radio.phy, channel, useBand)
       return
@@ -337,9 +356,10 @@ Panel {
     }
     var pick = radio ? defaultChannel(radio) : { channel: pendingChannel || 0, band: "" }
     var channel = pendingChannel || pick.channel
-    var width = pendingWidth || (radio ? Model.parkWidth(radio, pick.band) : 20)
-    if (kind === "capture") lab.captureStart(phy, true, channel, pick.band, width)
-    else lab.monitorOn(phy, channel, width, true, pick.band)
+    var band = pendingBand || pick.band
+    var width = pendingWidth || (radio ? Model.parkWidth(radio, band) : 20)
+    if (kind === "capture") lab.captureStart(phy, true, channel, band, width)
+    else lab.monitorOn(phy, channel, width, true, band)
   }
 
   function setRadioCursor(index) {
@@ -361,9 +381,10 @@ Panel {
   Service {
     id: lab
     settings: root.settings
+    panelOpen: root.opened
   }
 
-  IpcHandler {
+  ShellIpc {
     target: root.ipcTarget
     function open(): void { root.open() }
     function close(): void { root.close() }
@@ -377,6 +398,7 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
+    tooltipText: Model.barTooltip(lab.status)
     iconComponent: Component {
       Item {
         RadioLabIcon {
@@ -498,6 +520,7 @@ Panel {
           }
 
           Text {
+            textFormat: Text.PlainText
             visible: lab.actionStatus !== "" || lab.lastError !== ""
             width: parent.width
             text: lab.actionStatus !== "" ? lab.actionStatus : lab.lastError
@@ -508,11 +531,12 @@ Panel {
           }
 
           Text {
+            textFormat: Text.PlainText
             visible: !root.helperReady
             width: parent.width
             text: root.helperState === "missing"
               ? "Install the helper once to arm monitor mode, channel parking, hopping, and pcap capture. Inventory still works without it."
-              : "Start the helper to park radios on channels and capture. Polkit will ask for your password."
+              : "Start the helper to park radios on channels and capture."
             color: root.dim
             font.family: root.fontFamily
             font.pixelSize: Style.font.bodySmall
@@ -532,6 +556,7 @@ Panel {
             }
 
             Text {
+              textFormat: Text.PlainText
               visible: radios.length === 0
               width: parent.width
               text: "No nl80211 radios yet. Plug in USB WNICs to monitor extra channels in parallel."
@@ -560,13 +585,31 @@ Panel {
             width: parent.width
             spacing: Style.space(10)
 
-            PanelSectionHeader {
-              text: airRows.length ? ("AIR · " + airRows.length) : "AIR"
-              foreground: root.foreground
-              fontFamily: root.fontFamily
+            Row {
+              width: parent.width
+              PanelSectionHeader {
+                text: airRows.length ? ("AIR · " + airRows.length) : "AIR"
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                anchors.verticalCenter: parent.verticalCenter
+              }
+              Item { width: Math.max(0, parent.width - parent.children[0].implicitWidth - (clearAirBtn.visible ? clearAirBtn.implicitWidth : 0)); height: 1 }
+              Button {
+                id: clearAirBtn
+                visible: airRows.length > 0 && root.helperReady
+                text: "Clear"
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                fontSize: Style.font.bodySmall
+                bordered: true
+                enabled: !lab.busy
+                tooltipText: "Clear heard beacons and clients"
+                onClicked: lab.clearAir()
+              }
             }
 
             Text {
+              textFormat: Text.PlainText
               visible: airRows.length === 0
               width: parent.width
               text: "Listening for beacons…"
@@ -619,6 +662,7 @@ Panel {
                 width: column.width
                 spacing: Style.space(8)
                 Text {
+                  textFormat: Text.PlainText
                   width: Style.space(108)
                   text: modelData.client || "—"
                   color: root.dim
@@ -627,6 +671,7 @@ Panel {
                   elide: Text.ElideRight
                 }
                 Text {
+                  textFormat: Text.PlainText
                   width: Math.max(0, parent.width - Style.space(108) - clientRssi.implicitWidth - parent.spacing * 2)
                   text: Model.clientLabel(modelData)
                   color: root.foreground
@@ -636,6 +681,7 @@ Panel {
                 }
                 Text {
                   id: clientRssi
+                  textFormat: Text.PlainText
                   text: Model.formatRssi(modelData.rssi)
                   color: root.foreground
                   font.family: root.fontFamily
@@ -645,7 +691,7 @@ Panel {
             }
           }
 
-          PanelSeparator { visible: captureRows.length > 0 || lab.captureCount > 0; foreground: root.foreground }
+          PanelSeparator { visible: captureRows.length > 0 || helperReady; foreground: root.foreground }
 
           Column {
             visible: captureRows.length > 0 || helperReady
@@ -672,6 +718,7 @@ Panel {
             }
 
             Text {
+              textFormat: Text.PlainText
               visible: captureRows.length === 0
               width: parent.width
               text: "Pcaps and scan surveys land in ~/radio-lab/captures"
@@ -695,16 +742,26 @@ Panel {
       }
 
       ConfirmDialog {
+        id: stealConfirm
         z: 20
         anchors.fill: parent
         opened: lab.stealArmed
+        onOpenedChanged: {
+          selectedIndex = 0
+          if (opened) forceActiveFocus()
+          else keyCatcher.forceActiveFocus()
+        }
+        Keys.onPressed: function(event) {
+          handleKey(event)
+          event.accepted = true
+        }
         message: lab.stealKind === "unlock"
           ? "This PCIe radio is your internet link. Using it for lab work will drop Wi-Fi. Prefer the USB NIC. Restore Wi-Fi brings this radio back."
           : "This is your only station radio. Monitor mode will drop Wi-Fi internet. Plug in a USB WNIC to capture without disconnecting."
         confirmText: lab.stealKind === "unlock" ? "Use for lab" : "Convert anyway"
         cancelText: "Cancel"
         foreground: root.foreground
-        background: Color.popups.background
+        background: Commons.Color.popups.background
         fontFamily: root.fontFamily
         onCanceled: lab.stealArmed = false
         onConfirmed: root.confirmSteal()
@@ -729,7 +786,9 @@ Panel {
     bordered: true
 
     readonly property string focusBand: root.bandFor(radio)
-    readonly property var presets: Model.channelPresets(radio, focusBand)
+    readonly property bool showingAll6: !!root.showAll6ByPhy[radio.phy]
+    readonly property var presets: Model.channelPresets(radio, focusBand, showingAll6)
+    readonly property int all6Count: focusBand === "6" ? Model.capChannels(radio, "6").length : 0
     readonly property var scanChans: Model.scanChannels(radio, focusBand)
     readonly property bool scanning: Model.scanningBand(radio, focusBand)
     readonly property var widths: Model.widthOptions(radio, focusBand)
@@ -754,6 +813,7 @@ Panel {
           width: parent.width - rolePill.implicitWidth - parent.spacing
           spacing: Style.space(2)
           Text {
+            textFormat: Text.PlainText
             width: parent.width
             text: Model.radioTitle(card.radio)
             color: root.foreground
@@ -763,6 +823,7 @@ Panel {
             elide: Text.ElideRight
           }
           Text {
+            textFormat: Text.PlainText
             width: parent.width
             text: Model.radioMeta(card.radio)
             color: root.dim
@@ -778,10 +839,11 @@ Panel {
           implicitHeight: roleText.implicitHeight + Style.space(4)
           anchors.verticalCenter: parent.verticalCenter
           color: "transparent"
-          borderSpec: Border.controlSpec("normal", root.foreground, Color.accent)
+          borderSpec: Border.controlSpec("normal", root.foreground, Commons.Color.accent)
           radius: Style.cornerRadius
           Text {
             id: roleText
+            textFormat: Text.PlainText
             anchors.centerIn: parent
             text: !root.isPassive(card.radio)
               ? Model.radioRoleLabel(card.radio)
@@ -795,6 +857,7 @@ Panel {
       }
 
       Text {
+        textFormat: Text.PlainText
         width: parent.width
         text: Model.radioChannelText(card.radio)
         color: root.dim
@@ -804,6 +867,7 @@ Panel {
       }
 
       Text {
+        textFormat: Text.PlainText
         visible: !!(card.radio.error)
         width: parent.width
         text: String(card.radio.error || "")
@@ -814,6 +878,7 @@ Panel {
       }
 
       Text {
+        textFormat: Text.PlainText
         visible: !card.radio.error && !!(card.radio.note) && card.radio.note !== "disabled"
         width: parent.width
         text: String(card.radio.note || "")
@@ -865,6 +930,7 @@ Panel {
       }
 
       Text {
+        textFormat: Text.PlainText
         visible: card.labLocked
         width: parent.width
         text: "This radio is your internet link. Scan looks for networks without leaving Wi-Fi. Monitor and capture need Use for lab, or a USB NIC."
@@ -932,7 +998,7 @@ Panel {
           selected: !root.isPassive(card.radio)
             ? card.scanning
             : card.radio.role === "monitor"
-          enabled: !lab.busy && (root.helperReady || card.radio.role !== "station" || !root.isPassive(card.radio))
+          enabled: root.helperReady && !lab.busy
           tooltipText: !root.isPassive(card.radio)
             ? (card.scanning
               ? "Stop scanning the selected band"
@@ -995,6 +1061,18 @@ Panel {
             onClicked: root.parkOn(card.radio, modelData.channel, Model.parkWidth(card.radio, modelData.band), modelData.band)
           }
         }
+        Button {
+          visible: card.focusBand === "6" && card.all6Count > 15
+          text: card.showingAll6 ? "PSC" : ("All (" + card.all6Count + ")")
+          fontFamily: root.fontFamily
+          fontSize: Style.font.caption
+          foreground: root.dim
+          bordered: true
+          horizontalPadding: Style.space(8)
+          verticalPadding: Style.space(3)
+          tooltipText: card.showingAll6 ? "Show 6 GHz Preferred Scanning Channels only" : "Show all 6 GHz channels"
+          onClicked: root.toggleAll6For(card.radio.phy)
+        }
       }
 
       Flow {
@@ -1002,6 +1080,7 @@ Panel {
         width: parent.width
         spacing: Style.space(4)
         Text {
+          textFormat: Text.PlainText
           text: "WIDTH"
           color: root.dim
           font.family: root.fontFamily
@@ -1065,6 +1144,7 @@ Panel {
     }
 
     Text {
+      textFormat: Text.PlainText
       visible: !rows || rows.length === 0
       width: parent.width
       text: "No BSS"
@@ -1106,6 +1186,7 @@ Panel {
 
       Text {
         id: chText
+        textFormat: Text.PlainText
         width: Style.space(28)
         text: row.channel ? String(row.channel) : "—"
         color: root.dim
@@ -1114,6 +1195,7 @@ Panel {
       }
       Text {
         id: widthText
+        textFormat: Text.PlainText
         width: Style.space(52)
         text: Model.formatWidth(row.width)
         color: root.dim
@@ -1122,6 +1204,7 @@ Panel {
       }
       Text {
         id: ssidText
+        textFormat: Text.PlainText
         width: Math.max(0, parent.width - chText.width - widthText.width - rssiText.width - secText.width - parent.spacing * 4)
         text: Model.ssidLabel(row)
         color: root.foreground
@@ -1133,6 +1216,7 @@ Panel {
       }
       Text {
         id: secText
+        textFormat: Text.PlainText
         text: row.security || ""
         color: root.dim
         font.family: root.fontFamily
@@ -1140,6 +1224,7 @@ Panel {
       }
       Text {
         id: rssiText
+        textFormat: Text.PlainText
         text: Model.formatRssi(row.rssi)
         color: root.foreground
         font.family: root.fontFamily
@@ -1147,8 +1232,25 @@ Panel {
       }
     }
 
-    HoverHandler {
-      onHoveredChanged: if (hovered) root.setAirCursor(air.airPos)
+    MouseArea {
+      id: airMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: root.helperReady ? Qt.PointingHandCursor : Qt.ArrowCursor
+      onEntered: root.setAirCursor(air.airPos)
+      onClicked: {
+        if (!root.helperReady || lab.busy) return
+        var tune = root.selectedRadio()
+        if (tune && air.row && air.row.channel) {
+          var apBand = air.row.band || Model.airBand(air.row)
+          root.parkOn(tune, air.row.channel, Model.parkWidth(tune, apBand), apBand)
+        }
+      }
+    }
+
+    PanelToolTip {
+      visible: airMouse.containsMouse && Model.airTooltip(air.row) !== ""
+      text: Model.airTooltip(air.row)
     }
   }
 
@@ -1159,6 +1261,18 @@ Panel {
     hasCursor: root.cursorActive && root.focusSection === "captures" && root.captureIndex === rowIndex
     foreground: root.foreground
     implicitHeight: capInner.implicitHeight + Style.space(12)
+
+    MouseArea {
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onEntered: {
+        root.cursorActive = true
+        root.focusSection = "captures"
+        root.captureIndex = cap.rowIndex
+      }
+      onClicked: if (cap.row && cap.row.path) lab.openCapture(cap.row.path)
+    }
 
     Row {
       id: capInner
@@ -1173,6 +1287,7 @@ Panel {
         width: parent.width - openBtn.implicitWidth - parent.spacing
         spacing: Style.space(2)
         Text {
+          textFormat: Text.PlainText
           width: parent.width
           text: row.name || Model.captureName(row.path)
           color: root.foreground
@@ -1181,8 +1296,9 @@ Panel {
           elide: Text.ElideMiddle
         }
         Text {
+          textFormat: Text.PlainText
           width: parent.width
-          text: Model.formatBytes(row.bytes) + " · " + Model.relativeTime(row.mtime, Date.now())
+          text: Model.formatCaptureMeta(row, Date.now())
           color: root.dim
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption

@@ -8,6 +8,7 @@ Item {
   id: root
 
   property var settings: ({})
+  property bool panelOpen: false
   property var status: Model.emptyStatus()
   property bool refreshing: false
   // Status polls every few seconds. Counting them as busy disables every
@@ -35,9 +36,9 @@ Item {
     return Quickshell.env("HOME") + "/.config/omarchy/plugins/radio-lab"
   }
   readonly property string ctl: {
-    var resolved = urlToPath(Qt.resolvedUrl("bin/wnic-ctl"))
+    var resolved = urlToPath(Qt.resolvedUrl("bin/wnicd"))
     if (resolved && resolved.charAt(0) === "/") return resolved
-    return pluginDir + "/bin/wnic-ctl"
+    return pluginDir + "/bin/wnicd"
   }
   readonly property string installer: {
     var resolved = urlToPath(Qt.resolvedUrl("bin/install.sh"))
@@ -49,6 +50,11 @@ Item {
     var n = parseInt(String(settings && settings.refreshIntervalSec != null ? settings.refreshIntervalSec : 2), 10)
     if (!isFinite(n)) n = 2
     return Math.max(1, Math.min(15, n))
+  }
+  readonly property int pollIntervalMs: {
+    if (panelOpen || captureCount > 0 || monitorCount > 0)
+      return Math.max(1000, refreshIntervalSec * 1000)
+    return 15000
   }
   readonly property bool helperReady: Model.helperReady(status)
   readonly property string helperState: Model.helperState(status)
@@ -198,6 +204,12 @@ Item {
     runCtl(["enable", phy])
   }
 
+  function clearAir() {
+    pendingPhy = ""
+    pendingKind = "clear-air"
+    runCtl(["clear-air"])
+  }
+
   function installHelper() {
     if (helperProc.running) return
     actionStatus = "Installing helper…"
@@ -212,7 +224,7 @@ Item {
       installHelper()
       return
     }
-    helperProc.command = ["pkexec", "systemctl", "start", "wnicd"]
+    helperProc.command = ["systemctl", "start", "wnicd.service"]
     helperProc.running = true
   }
 
@@ -341,7 +353,7 @@ Item {
 
   Timer {
     id: poll
-    interval: Math.max(1000, root.refreshIntervalSec * 1000)
+    interval: root.pollIntervalMs
     repeat: true
     running: true
     onTriggered: root.refresh()
@@ -368,20 +380,30 @@ Item {
   }
 
   Timer {
-    id: watchdog
-    interval: 12000
+    id: statusWatchdog
+    interval: 10000
     repeat: false
-    running: statusProc.running || actionProc.running
+    running: statusProc.running
     onTriggered: {
       if (statusProc.running) {
         statusProc.running = false
         root.refreshing = false
         if (!root.lastError) root.lastError = "status timed out"
       }
+    }
+  }
+
+  Timer {
+    id: actionWatchdog
+    interval: 35000
+    repeat: false
+    running: actionProc.running
+    onTriggered: {
       if (actionProc.running) {
         actionProc.running = false
         root.pendingPhy = ""
         root.pendingKind = ""
+        root.actionStatus = ""
         if (!root.lastError) root.lastError = "Command timed out"
       }
     }

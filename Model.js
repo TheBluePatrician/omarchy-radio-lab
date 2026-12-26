@@ -212,7 +212,7 @@ function radioChannelText(radio) {
 }
 
 function psc6() {
-  return [5, 21, 37, 53, 69, 85, 101, 117, 133, 149, 165]
+  return [5, 21, 37, 53, 69, 85, 101, 117, 133, 149, 165, 181, 197, 213, 229]
 }
 
 function channels24() {
@@ -377,7 +377,7 @@ function uplinkRadio(status) {
   return null
 }
 
-function channelPresets(radio, band) {
+function channelPresets(radio, band, showAll6) {
   var presets = []
   var bands = radioBands(radio)
   var focus = band || defaultBand(radio)
@@ -391,7 +391,7 @@ function channelPresets(radio, band) {
     var five = capChannels(radio, "5")
     for (var f = 0; f < five.length; f++) add(five[f], "5")
   } else if (focus === "6" && bands.indexOf("6") >= 0) {
-    var six = capChannels(radio, "6")
+    var six = showAll6 ? capChannels(radio, "6") : radioPsc6(radio)
     for (var i = 0; i < six.length; i++) add(six[i], "6")
   }
   if (radio && radio.channel && (radio.band || focus) === focus) {
@@ -588,6 +588,58 @@ function relativeTime(mtime, now) {
   return Math.floor(seconds / 86400) + "d ago"
 }
 
+function formatCaptureMeta(row, now) {
+  if (!row) return ""
+  var size = formatBytes(row.bytes)
+  var rel = relativeTime(row.mtime, now)
+  return rel ? (size + " · " + rel) : size
+}
+
+function airTooltip(row) {
+  if (!row) return ""
+  var parts = []
+  if (row.bssid) parts.push(String(row.bssid))
+  if (row.freq) parts.push(Math.round(Number(row.freq)) + " MHz")
+  if (row.width) parts.push(Math.round(Number(row.width)) + " MHz wide")
+  if (row.security) parts.push(String(row.security))
+  if (row.beacons) parts.push(Math.round(Number(row.beacons)) + " beacons")
+  if (row.iface) parts.push("via " + String(row.iface))
+  parts.push("Click to park")
+  return parts.join(" · ")
+}
+
+function barTooltip(status) {
+  if (!status) return "Radio Lab"
+  var radios = Array.isArray(status.radios) ? status.radios : []
+  var count = Number(status.radio_count || radios.length || 0)
+  if (count <= 0) return "Radio Lab · No wireless NICs"
+  if (!helperReady(status)) {
+    return helperState(status) === "missing"
+      ? "Radio Lab · Helper not installed"
+      : "Radio Lab · Helper stopped"
+  }
+  var capCount = Number(status.capture_count || 0)
+  if (capCount > 0) {
+    var pkts = 0
+    for (var i = 0; i < radios.length; i++) {
+      if (radios[i] && radios[i].capturing) pkts += Number(radios[i].capture_packets || 0)
+    }
+    return "Radio Lab · Capturing (" + pkts + " pkts)"
+  }
+  var monCount = Number(status.monitor_count || 0)
+  if (monCount > 0) {
+    var details = []
+    for (var j = 0; j < radios.length; j++) {
+      var r = radios[j]
+      if (r && (r.role === "monitor" || r.role === "hopper" || r.role === "active")) {
+        details.push(radioDetail(r))
+      }
+    }
+    return "Radio Lab · " + (details.length ? details.join(", ") : (monCount + " active"))
+  }
+  return "Radio Lab · " + (count === 1 ? "1 radio" : (count + " radios"))
+}
+
 function barBadge(status) {
   var radios = (status && status.radios) || []
   return radios.length
@@ -655,6 +707,9 @@ if (typeof module !== "undefined") {
     visibleCaptures: visibleCaptures,
     clientLabel: clientLabel,
     relativeTime: relativeTime,
+    formatCaptureMeta: formatCaptureMeta,
+    airTooltip: airTooltip,
+    barTooltip: barTooltip,
     barBadge: barBadge,
     barMode: barMode,
     heroTitle: heroTitle,

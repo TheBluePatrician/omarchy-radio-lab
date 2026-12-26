@@ -25,11 +25,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 PLUGIN_ID = "radio-lab"
+WNICD_VERSION = "1.2.0"
 RLAB_PREFIX = "rlab"
 DEFAULT_SOCKET = "/run/wnicd/control.sock"
 DEFAULT_STATUS = "/run/wnicd/status.json"
 DEFAULT_DIR = "/run/wnicd"
 SNAPLEN = 65535
+PCAP_FLUSH_PACKETS = 64
+PCAP_FLUSH_SEC = 0.25
+SNIFFER_RCVBUF = 4 * 1024 * 1024
+IDLE_STATUS_INTERVAL = 15.0
+ACTIVE_STATUS_INTERVAL = 2.0
+SNAPSHOT_CACHE_TTL = 0.8
+PHY_CACHE_TTL = 60.0
 DLT_EN10MB = 1
 DLT_IEEE802_11 = 105
 DLT_PRISM_HEADER = 119
@@ -196,6 +204,15 @@ def is_uplink_radio(sysfs: dict) -> bool:
 
 
 def default_route_iface() -> str:
+    try:
+        with open("/proc/net/route", "r", encoding="utf-8", errors="replace") as fp:
+            next(fp, None)
+            for line in fp:
+                parts = line.split()
+                if len(parts) >= 4 and parts[1] == "00000000" and (int(parts[3], 16) & 0x2):
+                    return parts[0]
+    except (OSError, ValueError):
+        pass
     for args in (
         ["ip", "-4", "route", "show", "default"],
         ["ip", "-6", "route", "show", "default"],
@@ -1005,7 +1022,13 @@ RT_ALIGN = {
     4: (2, 2),   # fhss
     5: (1, 1),   # dbm antsignal
     6: (1, 1),   # dbm antnoise
+    7: (2, 2),   # lock quality
+    8: (2, 2),   # tx attenuation
+    9: (2, 2),   # db tx attenuation
+    10: (1, 1),  # dbm tx power
     11: (1, 1),  # antenna
+    12: (1, 1),  # db antsignal
+    13: (1, 1),  # db antnoise
     14: (2, 2),  # rx flags
     19: (1, 3),  # mcs
     20: (4, 8),  # ampdu
@@ -1239,10 +1262,33 @@ def prefer_ssid(new, old) -> str:
     return new_s
 
 
+def _parse_rsn_akms(data: bytes) -> set[int]:
+    """Extract standard IEEE 802.11 (OUI 00:0f:ac) AKM suite types from an RSN IE."""
+    akms: set[int] = set()
+    # Version(2) + Group Cipher(4) + Pairwise Count(2)
+    if len(data) < 8:
+        return akms
+    pos = 6
+    pw_count = struct.unpack_from("<H", data, pos)[0]
+    pos += 2 + pw_count * 4
+    if pos + 2 > len(data):
+        return akms
+    akm_count = struct.unpack_from("<H", data, pos)[0]
+    pos += 2
+    for _ in range(min(akm_count, 16)):
+        if pos + 4 > len(data):
+            break
+        if data[pos:pos + 3] == b"\x00\x0f\xac":
+            akms.add(data[pos + 3])
+        pos += 4
+    return akms
+
+
 def parse_ies(body: bytes) -> dict:
     ssid = None
     channel = 0
     rsn = False
+    rsn_akms: set[int] = set()
     wpa = False
     ht = False
     vht = False
@@ -1270,6 +1316,7 @@ def parse_ies(body: bytes) -> dict:
             channel = data[0]
         elif tag == 48:
             rsn = True
+            rsn_akms.update(_parse_rsn_akms(data))
         elif tag == 45:
             ht = True
         elif tag == 61 and len(data) >= 2:  # HT Operation
@@ -1296,6 +1343,7 @@ def parse_ies(body: bytes) -> dict:
         "ssid": ssid,
         "channel": channel,
         "rsn": rsn,
+        "rsn_akms": rsn_akms,
         "wpa": wpa,
         "ht": ht,
         "vht": vht,
@@ -1322,6 +1370,24 @@ def _prefer_width(new, old) -> int:
 def security_label(cap: int, ies: dict) -> str:
     privacy = bool(cap & 0x0010)
     if ies.get("rsn"):
+        akms = ies.get("rsn_akms") or set()
+        has_sae = bool(akms & {8, 9, 24, 25})
+        has_psk = bool(akms & {2, 4, 6})
+        has_ent3 = bool(akms & {12, 13})
+        has_ent = bool(akms & {1, 3, 5})
+        has_owe = 18 in akms
+        if has_owe and not (has_sae or has_psk or has_ent or has_ent3):
+            return "OWE"
+        if has_sae and has_psk:
+            return "WPA2/WPA3"
+        if has_sae:
+            return "WPA3"
+        if has_ent3:
+            return "WPA3-Ent"
+        if has_ent:
+            return "WPA2-Ent"
+        if has_psk:
+            return "WPA2"
         return "WPA3/WPA2" if ies.get("he") else "WPA2/WPA3"
     if ies.get("wpa"):
         return "WPA"
@@ -1419,6 +1485,8 @@ class PcapWriter:
         self.fp.flush()
         self.packets = 0
         self.bytes = 24
+        self._pending_flush = 0
+        self._last_flush = time.monotonic()
         self.lock = threading.Lock()
         self.closed = False
 
@@ -1436,6 +1504,7 @@ class PcapWriter:
 
     def write(self, packet: bytes) -> None:
         now = time.time()
+        mono = time.monotonic()
         sec = int(now)
         usec = int((now - sec) * 1_000_000)
         data = packet[:SNAPLEN]
@@ -1444,9 +1513,13 @@ class PcapWriter:
             if self.closed:
                 return
             self.fp.write(header + data)
-            self.fp.flush()
             self.packets += 1
             self.bytes += 16 + len(data)
+            self._pending_flush += 1
+            if self._pending_flush >= PCAP_FLUSH_PACKETS or (mono - self._last_flush) >= PCAP_FLUSH_SEC:
+                self.fp.flush()
+                self._pending_flush = 0
+                self._last_flush = mono
 
     def close(self) -> None:
         with self.lock:
@@ -1499,10 +1572,10 @@ _phy_cache_at = 0.0
 
 def iw_phy_info(phy: str | None = None) -> dict[str, dict]:
     global _phy_cache, _phy_cache_at
-    now = time.time()
+    now = time.monotonic()
     live = list_phys()
-    cache_miss = bool(live) and any(name not in _phy_cache for name in live)
-    if _phy_cache and not cache_miss and now - _phy_cache_at < 8:
+    cache_miss = set(live) != set(_phy_cache.keys())
+    if _phy_cache and not cache_miss and now - _phy_cache_at < PHY_CACHE_TTL:
         return _phy_cache
     args = ["iw", "phy"]
     if phy:
@@ -1511,6 +1584,9 @@ def iw_phy_info(phy: str | None = None) -> dict[str, dict]:
     parsed = parse_iw_phy(out) if code == 0 else {}
     if parsed:
         _phy_cache = parsed
+        _phy_cache_at = now
+    elif not live:
+        _phy_cache = {}
         _phy_cache_at = now
     return parsed or _phy_cache
 
@@ -1694,22 +1770,26 @@ def default_capture_dir() -> str:
     return str(Path(home) / "radio-lab" / "captures")
 
 
-def list_captures(directory: str, limit: int = 12) -> list[dict]:
+def list_captures(directory: str, limit: int = 16) -> list[dict]:
     root = Path(directory)
     if not root.is_dir():
         return []
-    files = sorted(list(root.glob("*.pcap")) + list(root.glob("*.jsonl")), key=lambda p: p.stat().st_mtime, reverse=True)
+    entries: list[tuple[float, int, Path]] = []
+    for pattern in ("*.pcap", "*.jsonl"):
+        for path in root.glob(pattern):
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            entries.append((st.st_mtime, st.st_size, path))
+    entries.sort(key=lambda item: item[0], reverse=True)
     out = []
-    for path in files[:limit]:
-        try:
-            st = path.stat()
-        except OSError:
-            continue
+    for mtime, size, path in entries[:limit]:
         out.append({
             "name": path.name,
             "path": str(path),
-            "bytes": st.st_size,
-            "mtime": int(st.st_mtime),
+            "bytes": size,
+            "mtime": int(mtime),
         })
     return out
 
@@ -1738,10 +1818,11 @@ def socket_alive(path: str = DEFAULT_SOCKET) -> bool:
 class RadioLab:
     def __init__(self, allow_uid: int, capture_dir: str, sock_path: str):
         self.allow_uid = allow_uid
+        self.allow_gid = uid_to_gid(allow_uid)
         self.capture_dir = Path(capture_dir)
         self.capture_dir.mkdir(parents=True, exist_ok=True)
         try:
-            os.chown(self.capture_dir, allow_uid, -1)
+            os.chown(self.capture_dir, allow_uid, self.allow_gid)
         except OSError:
             pass
         self.sock_path = sock_path
@@ -1755,6 +1836,9 @@ class RadioLab:
         self.writers: dict[str, PcapWriter] = {}
         self.surveys: dict[str, object] = {}
         self.stop = threading.Event()
+        self._status_wake = threading.Event()
+        self._snap_cache: dict | None = None
+        self._snap_cache_at = 0.0
         self.command_lock = threading.Lock()
         self.client_slots = threading.Semaphore(MAX_RPC_CLIENTS)
         Path(DEFAULT_DIR).mkdir(parents=True, exist_ok=True)
@@ -1762,11 +1846,27 @@ class RadioLab:
     def helper_meta(self) -> dict:
         return {
             "state": "running",
+            "version": WNICD_VERSION,
             "socket": self.sock_path,
             "pid": os.getpid(),
             "allow_uid": self.allow_uid,
             "capture_dir": str(self.capture_dir),
         }
+
+    def is_active(self) -> bool:
+        with self.lock:
+            if self.writers or self.surveys or self.scanners:
+                return True
+            return any(
+                (entry.get("role") or "") in ("monitor", "hopper", "active")
+                for entry in self.radios.values()
+            )
+
+    def invalidate_snapshot(self) -> None:
+        with self.lock:
+            self._snap_cache = None
+            self._snap_cache_at = 0.0
+        self._status_wake.set()
 
     def _expire_seen(self, table: OrderedDict, ttl: int) -> None:
         now = time.time()
@@ -1774,8 +1874,11 @@ class RadioLab:
         for key in stale:
             table.pop(key, None)
 
-    def snapshot(self) -> dict:
+    def snapshot(self, fresh: bool = False) -> dict:
+        now = time.monotonic()
         with self.lock:
+            if not fresh and self._snap_cache is not None and (now - self._snap_cache_at) < SNAPSHOT_CACHE_TTL:
+                return self._snap_cache
             self._expire_seen(self.air, AIR_TTL_SEC)
             self._expire_seen(self.clients, CLIENT_TTL_SEC)
             radios = json.loads(json.dumps(self.radios))
@@ -1806,17 +1909,21 @@ class RadioLab:
                 "clients": clients,
                 "captures": list_captures(str(self.capture_dir)),
             }
-        return collect_inventory(extra)
+        snap = collect_inventory(extra)
+        with self.lock:
+            self._snap_cache = snap
+            self._snap_cache_at = time.monotonic()
+        return snap
 
-    def persist_status(self) -> None:
+    def persist_status(self, fresh: bool = False) -> None:
         try:
-            payload = self.snapshot()
+            payload = self.snapshot(fresh=fresh)
             path = Path(DEFAULT_STATUS)
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(payload), encoding="utf-8")
             tmp.replace(path)
             try:
-                os.chown(path, self.allow_uid, -1)
+                os.chown(path, self.allow_uid, self.allow_gid)
             except OSError:
                 pass
             os.chmod(path, 0o600)
@@ -1858,6 +1965,10 @@ class RadioLab:
         mutating = cmd not in ("status", "ping", "")
         if mutating and not self.command_lock.acquire(timeout=25):
             return {"ok": False, "error": "busy"}
+        if mutating:
+            with self.lock:
+                self._snap_cache = None
+                self._snap_cache_at = 0.0
         try:
             if cmd == "status":
                 return {"ok": True, "data": self.snapshot()}
@@ -1893,14 +2004,23 @@ class RadioLab:
                 return self.active_scan_stop(req)
             if cmd == "survey":
                 return self.survey(req)
+            if cmd == "clear_air":
+                return self.clear_air()
             if cmd == "ping":
-                return {"ok": True, "data": {"pid": os.getpid()}}
+                return {"ok": True, "data": {"pid": os.getpid(), "version": WNICD_VERSION}}
             return {"ok": False, "error": f"unknown command {cmd}"}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
         finally:
             if mutating:
+                self._status_wake.set()
                 self.command_lock.release()
+
+    def clear_air(self) -> dict:
+        with self.lock:
+            self.air.clear()
+            self.clients.clear()
+        return {"ok": True, "data": self.snapshot(fresh=True)}
 
     def _radio(self, phy: str) -> dict:
         with self.lock:
@@ -2701,12 +2821,16 @@ class RadioLab:
             cmd = ["iw", "dev", iface, "scan", "freq"] + [str(f) for f in freqs]
             while not stop.is_set() and not self.stop.is_set():
                 code, out, err = run(cmd, timeout=timeout)
+                if stop.is_set() or self.stop.is_set() or self.scanners.get(phy) is not stop:
+                    return
                 try:
                     aps = parse_scan_dump(out) if code == 0 else []
                 except Exception:
                     aps = []
                     err = err or "scan parse error"
                 with self.lock:
+                    if stop.is_set() or self.scanners.get(phy) is not stop:
+                        return
                     st = self._radio(phy)
                     st["last_scan"] = len(aps)
                     st["band"] = band
@@ -2737,16 +2861,18 @@ class RadioLab:
                     # the NIC off-channel and stalls the link. A connected
                     # station hides `error` in the snapshot, so the outcome
                     # also lives in `note`.
-                    if not stop.is_set():
-                        with self.lock:
-                            st = self._radio(phy)
-                            st["role"] = "station"
-                            if code == 0:
-                                st["note"] = f"Heard {len(aps)} networks"
-                            elif st.get("error"):
-                                st["note"] = st["error"]
-                            self._clear_idle_tune(st)
+                    with self.lock:
+                        if stop.is_set() or self.scanners.get(phy) is not stop:
+                            return
+                        st = self._radio(phy)
+                        st["role"] = "station"
+                        if code == 0:
+                            st["note"] = f"Heard {len(aps)} networks"
+                        elif st.get("error"):
+                            st["note"] = st["error"]
+                        self._clear_idle_tune(st)
                     self.scanners.pop(phy, None)
+                    self.invalidate_snapshot()
                     return
                 stop.wait(0.5)
 
@@ -2892,12 +3018,16 @@ class RadioLab:
                         ["iw", "dev", iface, "scan", "freq", str(int(freq))],
                         timeout=8,
                     )
+                    if stop.is_set() or self.stop.is_set() or self.scanners.get(phy) is not stop:
+                        return
                     try:
                         aps = parse_scan_dump(out) if code == 0 else []
                     except Exception:
                         aps = []
                         err = err or "scan parse error"
                     with self.lock:
+                        if stop.is_set() or self.scanners.get(phy) is not stop:
+                            return
                         st = self._radio(phy)
                         st["channel"] = ch
                         st["band"] = use_band
@@ -2967,7 +3097,7 @@ class RadioLab:
             jsonl = self.capture_dir / f"{base}.jsonl"
             survey = SurveyLog(jsonl)
             try:
-                os.chown(jsonl, self.allow_uid, -1)
+                os.chown(jsonl, self.allow_uid, self.allow_gid)
             except OSError:
                 pass
             self.surveys[phy] = survey
@@ -2975,7 +3105,7 @@ class RadioLab:
             if iface not in self.writers:
                 writer = PcapWriter(path, dlt=DLT_IEEE802_11_RADIO, kind="survey")
                 try:
-                    os.chown(path, self.allow_uid, -1)
+                    os.chown(path, self.allow_uid, self.allow_gid)
                 except OSError:
                     pass
                 self.writers[iface] = writer
@@ -2987,7 +3117,7 @@ class RadioLab:
                 st["capture_path"] = str(path)
                 st["survey_seq"] = 0
                 st["note"] = "active-scan survey (this NIC cannot park a radiotap listen)"
-            return {"ok": True, "data": self.snapshot()}
+            return {"ok": True, "data": self.snapshot(fresh=True)}
         iface = str(req.get("iface") or (self.radios.get(phy) or {}).get("monitor_iface") or "")
         if not iface:
             if not phy:
@@ -3002,10 +3132,19 @@ class RadioLab:
             phy = self.phy_of_iface(iface) or "phy"
         self._wake_monitor(iface, phy, set_filter=True)
         state = self.radios.get(phy) or {}
-        channel = int(req.get("channel") or state.get("channel") or 0)
+        req_channel = int(req.get("channel") or 0)
+        req_band = str(req.get("band") or "")
+        channel = req_channel or int(state.get("channel") or 0)
         width = int(req.get("width") or state.get("width") or 20)
-        band = str(req.get("band") or state.get("band") or "")
-        mhz = state.get("freq") or None
+        band = req_band or str(state.get("band") or "")
+        if req.get("freq") or req.get("mhz"):
+            mhz = int(req.get("freq") or req.get("mhz") or 0) or None
+        elif (req_channel and req_channel != int(state.get("channel") or 0)) or (
+            req_band and req_band != str(state.get("band") or "")
+        ):
+            mhz = freq_of_channel(channel, band) or None
+        else:
+            mhz = state.get("freq") or freq_of_channel(channel, band) or None
         if channel:
             code, used_width, message = self._tune(iface, channel, width, band, mhz)
             with self.lock:
@@ -3015,11 +3154,13 @@ class RadioLab:
                     st["width"] = used_width
                     if band:
                         st["band"] = band
+                    if mhz:
+                        st["freq"] = mhz
                     st["error"] = ""
                 elif message:
                     st["error"] = message
         if iface in self.writers:
-            return {"ok": True, "data": self.snapshot()}
+            return {"ok": True, "data": self.snapshot(fresh=True)}
         hopping = bool(state.get("hop_channels"))
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         ch_part = "hop" if hopping else f"ch{channel or 'x'}"
@@ -3027,7 +3168,7 @@ class RadioLab:
         path = self.capture_dir / name
         writer = PcapWriter(path, dlt=iface_pcap_dlt(iface) or DLT_IEEE802_11_RADIO, kind="live")
         try:
-            os.chown(path, self.allow_uid, -1)
+            os.chown(path, self.allow_uid, self.allow_gid)
         except OSError:
             pass
         self._stop_sniffer(iface)
@@ -3110,6 +3251,10 @@ class RadioLab:
 
         def open_sock():
             sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0003))
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, SNIFFER_RCVBUF)
+            except OSError:
+                pass
             sock.bind((iface, 0))
             sock.settimeout(0.4)
             packet_set_promisc(sock, iface)
@@ -3253,27 +3398,32 @@ class RadioLab:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.bind(self.sock_path)
         try:
-            os.chown(self.sock_path, self.allow_uid, -1)
+            os.chown(self.sock_path, self.allow_uid, self.allow_gid)
         except OSError:
             pass
         os.chmod(self.sock_path, 0o600)
         sock.listen(16)
         sock.settimeout(0.5)
         self.adopt()
-        self.persist_status()
+        self.persist_status(fresh=True)
 
         def status_loop() -> None:
             while not self.stop.is_set():
+                interval = ACTIVE_STATUS_INTERVAL if self.is_active() else IDLE_STATUS_INTERVAL
+                self._status_wake.wait(timeout=interval)
+                self._status_wake.clear()
+                if self.stop.is_set():
+                    break
                 try:
-                    self.persist_status()
+                    self.persist_status(fresh=False)
                 except Exception:
                     pass
-                self.stop.wait(1.2)
 
         threading.Thread(target=status_loop, name="status", daemon=True).start()
 
         def handle_client(conn: socket.socket) -> None:
             try:
+                conn.settimeout(10.0)
                 creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
                 pid, uid, gid = struct.unpack("3i", creds)
                 if uid not in (0, self.allow_uid):
@@ -3338,6 +3488,7 @@ class RadioLab:
 
     def shutdown(self) -> None:
         self.stop.set()
+        self._status_wake.set()
         for event in list(self.scanners.values()):
             event.set()
         for event in list(self.sniffers.values()):
@@ -3394,6 +3545,25 @@ def _finalize_scan_ap(
     ap["width"] = _clamp_bss_width(width, band)
 
 
+def _security_from_rsn_suites(suites_text: str) -> str:
+    upper = str(suites_text or "").upper()
+    has_sae = "SAE" in upper
+    has_psk = "PSK" in upper
+    has_ent = "802.1X" in upper or "EAP" in upper
+    has_owe = "OWE" in upper
+    if has_owe and not (has_sae or has_psk or has_ent):
+        return "OWE"
+    if has_sae and has_psk:
+        return "WPA2/WPA3"
+    if has_sae:
+        return "WPA3"
+    if has_ent:
+        return "WPA3-Ent" if "SUITE-B" in upper else "WPA2-Ent"
+    if has_psk:
+        return "WPA2"
+    return "WPA2/WPA3"
+
+
 def parse_scan_dump(text: str) -> list[dict]:
     aps: list[dict] = []
     current: dict | None = None
@@ -3404,6 +3574,7 @@ def parse_scan_dump(text: str) -> list[dict]:
     he6_label = ""
     he6_ccfs0 = 0
     he6_ccfs1 = 0
+    in_rsn = False
 
     def close_current() -> None:
         if current is None:
@@ -3427,10 +3598,13 @@ def parse_scan_dump(text: str) -> list[dict]:
             he6_label = ""
             he6_ccfs0 = 0
             he6_ccfs1 = 0
+            in_rsn = False
             continue
         if current is None:
             continue
         stripped = line.strip()
+        if not stripped.startswith("*"):
+            in_rsn = False
         if stripped.startswith("freq:"):
             try:
                 current["freq"] = float(stripped.split(":", 1)[1].strip())
@@ -3459,10 +3633,16 @@ def parse_scan_dump(text: str) -> list[dict]:
                     current["channel"] = int(stripped.split()[-1])
                 except ValueError:
                     pass
+        elif stripped.startswith("capability:") and "Privacy" in stripped:
+            current["security"] = current.get("security") or "WEP/Privacy"
         elif "RSN:" in stripped:
+            in_rsn = True
             current["security"] = "WPA2/WPA3"
+        elif in_rsn and stripped.startswith("* Authentication suites:"):
+            current["security"] = _security_from_rsn_suites(stripped.split(":", 1)[1])
         elif stripped.startswith("WPA:"):
-            current["security"] = current.get("security") or "WPA"
+            if not current.get("security") or current["security"] == "WEP/Privacy":
+                current["security"] = "WPA"
         elif stripped.startswith("* secondary channel offset:") and ("above" in stripped.lower() or "below" in stripped.lower()):
             ht40 = True
         elif (m := _VHT_OP_WIDTH_LINE.match(stripped)):
@@ -3702,6 +3882,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("phy")
     p = sub.add_parser("survey")
     p.add_argument("iface")
+    sub.add_parser("clear-air", help="clear cached AIR beacons and clients")
     p = sub.add_parser("ping")
 
     commands = {
@@ -3709,7 +3890,7 @@ def main(argv: list[str] | None = None) -> int:
         "hop-start", "hop-stop", "scan-start", "scan-stop",
         "capture-start", "capture-stop", "restore",
         "restore-wifi", "disable", "enable", "active-scan-start", "active-scan-stop",
-        "survey", "ping",
+        "survey", "clear-air", "ping",
     }
     if not any(arg in commands for arg in argv):
         argv = ["status", *argv]
@@ -3763,9 +3944,19 @@ def main(argv: list[str] | None = None) -> int:
         return privileged("active_scan_stop", {"phy": args.phy}, pretty)
     if args.cmd == "survey":
         return privileged("survey", {"iface": args.iface}, pretty)
+    if args.cmd == "clear-air":
+        return privileged("clear_air", {}, pretty)
     if args.cmd == "ping":
         return print_json(need_helper(rpc("ping")), pretty)
     return 2
+
+
+def uid_to_gid(uid: int) -> int:
+    try:
+        import pwd
+        return pwd.getpwuid(uid).pw_gid
+    except Exception:
+        return -1
 
 
 def uid_to_home(uid: int) -> str:

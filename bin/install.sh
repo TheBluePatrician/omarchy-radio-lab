@@ -68,7 +68,7 @@ polkit.addRule(function(action, subject) {
 });
 EOF
 
-if command -v pacman >/dev/null 2>&1; then
+if ! command -v iw >/dev/null 2>&1 && command -v pacman >/dev/null 2>&1; then
   pacman -S --noconfirm --needed iw >/dev/null 2>&1 || true
 fi
 
